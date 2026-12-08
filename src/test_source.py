@@ -19,7 +19,7 @@ def test_connection():
                 cursor.execute(
                     "SELECT COUNT(*) FROM shop.customers;"
                 )
-                result = cursorpy.fetchone()
+                result = cursor.fetchone()
 
                 print("Connection Successful!")
                 print("Customers:", result[0])
