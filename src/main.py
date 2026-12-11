@@ -16,6 +16,8 @@ logging.basicConfig(
 
 def main():
     start_time = datetime.now(timezone.utc)
+    extraction_cutoff = start_time
+
     rows_read = 0
     rows_loaded = None
     status = "failed"
@@ -25,12 +27,21 @@ def main():
 
     try:
         print("Extracting data from Supabase...")
-        extracted_data = extract_all_tables()
 
-        rows_read = sum(len(df) for df in extracted_data.values())
+        extracted_data = extract_all_tables(
+            extraction_cutoff
+        )
+
+        rows_read = sum(
+            len(df) for df in extracted_data.values()
+        )
 
         print("Loading data into warehouse...")
-        load_all_tables(extracted_data)
+
+        load_all_tables(
+            extracted_data,
+            extraction_cutoff
+        )
 
         rows_loaded = rows_read
         status = "success"
@@ -42,8 +53,12 @@ def main():
 
     except Exception as error:
         error_message = str(error)
+
         logging.exception("Pipeline failed.")
-        print("Pipeline failed. Check logs/pipeline.log")
+
+        print(
+            "Pipeline failed. Check logs/pipeline.log"
+        )
 
     finally:
         end_time = datetime.now(timezone.utc)
@@ -57,13 +72,18 @@ def main():
                 status,
                 error_message
             )
+
             print(f"ETL run recorded: {status}")
 
         except Exception:
-            logging.exception("Could not save ETL run record.")
+            logging.exception(
+                "Could not save ETL run record."
+            )
 
         logging.info(f"Pipeline status: {status}")
-        logging.info(f"Pipeline duration: {end_time - start_time}")
+        logging.info(
+            f"Pipeline duration: {end_time - start_time}"
+        )
 
 
 if __name__ == "__main__":

@@ -2,10 +2,9 @@
 import logging
 import pandas as pd
 
-from sqlalchemy import create_engine, text
-from sqlalchemy.engine import URL
+from sqlalchemy import text
 
-from config import WAREHOUSE_DB
+from db import get_warehouse_engine
 
 
 PRIMARY_KEYS = {
@@ -29,27 +28,14 @@ INCREMENTAL_TABLES = [
 ]
 
 
-def get_warehouse_engine():
-    connection_url = URL.create(
-        drivername="postgresql+psycopg2",
-        username=WAREHOUSE_DB["user"],
-        password=WAREHOUSE_DB["password"],
-        host=WAREHOUSE_DB["host"],
-        port=int(WAREHOUSE_DB["port"]),
-        database=WAREHOUSE_DB["database"]
-    )
-
-    return create_engine(connection_url)
-
-
-def load_table(table_name, dataframe, engine, advance_watermark=False):
+def load_table(table_name, dataframe, engine):
 
     if table_name not in PRIMARY_KEYS:
         raise ValueError(f"Unknown table: {table_name}")
 
     if dataframe.empty:
-        logging.info(f"No new records for {table_name}")
         print(f"No new records for {table_name}")
+        logging.info(f"No new records for {table_name}")
         return
 
     primary_key = PRIMARY_KEYS[table_name]
@@ -123,53 +109,53 @@ def load_table(table_name, dataframe, engine, advance_watermark=False):
         raise
 
 
-def update_watermarks(extracted_data, engine):
+def update_watermarks(extraction_cutoff, engine):
 
     try:
         with engine.begin() as conn:
 
             for table_name in INCREMENTAL_TABLES:
 
-                dataframe = extracted_data[table_name]
-
-                if dataframe.empty:
-                    continue
-
-                latest_updated_at = (
-                    dataframe["updated_at"].dropna().max()
+                result = conn.execute(
+                    text("""
+                        UPDATE staging.etl_watermarks
+                        SET last_updated_at = GREATEST(
+                            last_updated_at,
+                            :extraction_cutoff
+                        )
+                        WHERE table_name = :table_name
+                    """),
+                    {
+                        "extraction_cutoff": extraction_cutoff,
+                        "table_name": table_name
+                    }
                 )
 
-                if pd.notna(latest_updated_at):
-
-                    conn.execute(
-                        text("""
-                            UPDATE staging.etl_watermarks
-                            SET last_updated_at = GREATEST(
-                                last_updated_at,
-                                :latest_updated_at
-                            )
-                            WHERE table_name = :table_name
-                        """),
-                        {
-                            "latest_updated_at": latest_updated_at,
-                            "table_name": table_name
-                        }
+                if result.rowcount != 1:
+                    raise ValueError(
+                        f"Expected one watermark row for "
+                        f"{table_name}, found {result.rowcount}"
                     )
 
-        logging.info("All incremental watermarks updated successfully.")
+        logging.info(
+            "All incremental watermarks advanced to "
+            f"{extraction_cutoff}"
+        )
 
     except Exception:
-        logging.exception("Failed to update incremental watermarks.")
+        logging.exception(
+            "Failed to update incremental watermarks."
+        )
         raise
 
 
-def load_all_tables(extracted_data):
+def load_all_tables(extracted_data, extraction_cutoff):
 
     engine = get_warehouse_engine()
 
     try:
 
-        # Load full-refresh tables first.
+        # Load full-load tables.
         for table_name in FULL_LOAD_TABLES:
             load_table(
                 table_name,
@@ -185,8 +171,8 @@ def load_all_tables(extracted_data):
                 engine
             )
 
-        # Advance watermarks only after every table has loaded.
-        update_watermarks(extracted_data, engine)
+        # Advance watermarks only after all seven loads succeed.
+        update_watermarks(extraction_cutoff, engine)
 
     finally:
         engine.dispose()

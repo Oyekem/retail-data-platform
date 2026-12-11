@@ -1,9 +1,12 @@
-import pandas as pd
+
 import logging
 import time
-from datetime import datetime, timezone, timedelta
-from db import get_source_connection, get_warehouse_connection
+import pandas as pd
 
+from datetime import datetime, timezone, timedelta
+from sqlalchemy import text
+
+from db import get_source_engine, get_warehouse_engine
 
 
 FULL_LOAD_TABLES = ["categories", "products"]
@@ -17,12 +20,18 @@ INCREMENTAL_TABLES = [
 ]
 
 CHUNK_SIZE = 1000
+LOOKBACK_DAYS = 30
 
 
-def extract_with_retries(extraction_function, table_name, max_retries=3):
+def extract_with_retries(
+    extraction_function,
+    table_name,
+    *args,
+    max_retries=3
+):
     for attempt in range(max_retries + 1):
         try:
-            return extraction_function(table_name)
+            return extraction_function(table_name, *args)
 
         except Exception:
             if attempt == max_retries:
@@ -40,45 +49,46 @@ def extract_with_retries(extraction_function, table_name, max_retries=3):
 
             time.sleep(wait_seconds)
 
+
 def get_watermark(table_name):
-    conn = None
+    engine = get_warehouse_engine()
 
     try:
-        conn = get_warehouse_connection()
+        with engine.connect() as conn:
+            result = conn.execute(
+                text("""
+                    SELECT last_updated_at
+                    FROM staging.etl_watermarks
+                    WHERE table_name = :table_name
+                """),
+                {"table_name": table_name}
+            ).fetchone()
 
-        with conn.cursor() as cursor:
-            cursor.execute(
-                """
-                SELECT last_updated_at
-                FROM staging.etl_watermarks
-                WHERE table_name = %s
-                """,
-                (table_name,)
+        if result is None:
+            raise ValueError(
+                f"No watermark found for {table_name}"
             )
 
-            result = cursor.fetchone()
-
-        return result[0] if result else None
+        return result[0]
 
     finally:
-        if conn:
-            conn.close()
+        engine.dispose()
 
 
 def extract_full_table(table_name):
-    conn = None
+    engine = get_source_engine()
 
     try:
         logging.info(f"Full extraction: {table_name}")
 
-        conn = get_source_connection()
+        query = text(
+            f'SELECT * FROM shop."{table_name}"'
+        )
 
-        query = f'SELECT * FROM shop."{table_name}"'
-
-        df = pd.read_sql_query(query, conn)
+        with engine.connect() as conn:
+            df = pd.read_sql_query(query, conn)
 
         print(f"Extracted {table_name}: {len(df)} rows")
-
         return df
 
     except Exception:
@@ -86,62 +96,72 @@ def extract_full_table(table_name):
         raise
 
     finally:
-        if conn:
-            conn.close()
+        engine.dispose()
 
 
-def extract_incremental_table(table_name):
+def extract_incremental_table(table_name, extraction_cutoff):
     stored_watermark = get_watermark(table_name)
 
-    if stored_watermark is None:
-        raise ValueError(
-            f"No watermark found for {table_name}"
+    if stored_watermark.tzinfo is None:
+        stored_watermark = stored_watermark.replace(
+            tzinfo=timezone.utc
         )
 
-    # Use a 30-day lookback to catch updates around the watermark
-    
+    lower_bound = (
+        min(stored_watermark, extraction_cutoff)
+        - timedelta(days=LOOKBACK_DAYS)
+    )
 
-    watermark = min(stored_watermark, datetime.now(timezone.utc)) - timedelta(days=30)
+    engine = get_source_engine()
 
-    conn = None
+    query = text(f"""
+        SELECT *
+        FROM shop."{table_name}"
+        WHERE updated_at >= :lower_bound
+          AND updated_at <= :extraction_cutoff
+        ORDER BY updated_at
+    """)
 
     try:
         logging.info(
             f"Incremental extraction: {table_name}, "
-            f"watermark: {watermark}"
+            f"lower bound: {lower_bound}, "
+            f"cutoff: {extraction_cutoff}"
         )
 
-        conn = get_source_connection()
+        with engine.connect() as conn:
 
-        query = f"""
-            SELECT *
-            FROM shop."{table_name}"
-            WHERE updated_at >= %s
-              AND updated_at <= CURRENT_TIMESTAMP
-            ORDER BY updated_at
-        """
+            if table_name == "order_items":
 
-        if table_name == "order_items":
-            chunks = pd.read_sql_query(
-                query,
-                conn,
-                params=(watermark,),
-                chunksize=CHUNK_SIZE
-            )
+                chunks = pd.read_sql_query(
+                    query,
+                    conn,
+                    params={
+                        "lower_bound": lower_bound,
+                        "extraction_cutoff": extraction_cutoff
+                    },
+                    chunksize=CHUNK_SIZE
+                )
 
-            dataframes = list(chunks)
+                dataframes = list(chunks)
 
-            if not dataframes:
-                return pd.DataFrame()
+                if not dataframes:
+                    df = pd.DataFrame()
+                else:
+                    df = pd.concat(
+                        dataframes,
+                        ignore_index=True
+                    )
 
-            df = pd.concat(dataframes, ignore_index=True)
-
-        else:
-            df = pd.read_sql_query(
-                query,
-                conn,
-                params=(watermark,)
-            )
+            else:
+                df = pd.read_sql_query(
+                    query,
+                    conn,
+                    params={
+                        "lower_bound": lower_bound,
+                        "extraction_cutoff": extraction_cutoff
+                    }
+                )
 
         print(
             f"Incrementally extracted {table_name}: "
@@ -157,11 +177,10 @@ def extract_incremental_table(table_name):
         raise
 
     finally:
-        if conn:
-            conn.close()
+        engine.dispose()
 
 
-def extract_all_tables():
+def extract_all_tables(extraction_cutoff):
     extracted_data = {}
 
     for table in FULL_LOAD_TABLES:
@@ -173,7 +192,8 @@ def extract_all_tables():
     for table in INCREMENTAL_TABLES:
         extracted_data[table] = extract_with_retries(
             extract_incremental_table,
-            table
+            table,
+            extraction_cutoff
         )
 
     return extracted_data
