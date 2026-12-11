@@ -1,8 +1,7 @@
 
 import logging
-from datetime import datetime, timezone
-
 import pandas as pd
+
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL
 
@@ -21,6 +20,14 @@ PRIMARY_KEYS = {
 
 FULL_LOAD_TABLES = ["categories", "products"]
 
+INCREMENTAL_TABLES = [
+    "customers",
+    "addresses",
+    "orders",
+    "order_items",
+    "payments"
+]
+
 
 def get_warehouse_engine():
     connection_url = URL.create(
@@ -35,14 +42,14 @@ def get_warehouse_engine():
     return create_engine(connection_url)
 
 
-def load_table(table_name, dataframe, engine):
+def load_table(table_name, dataframe, engine, advance_watermark=False):
 
     if table_name not in PRIMARY_KEYS:
         raise ValueError(f"Unknown table: {table_name}")
 
     if dataframe.empty:
-        print(f"No new records for {table_name}")
         logging.info(f"No new records for {table_name}")
+        print(f"No new records for {table_name}")
         return
 
     primary_key = PRIMARY_KEYS[table_name]
@@ -78,7 +85,6 @@ def load_table(table_name, dataframe, engine):
 
         with engine.begin() as conn:
 
-            # 1. Load extracted data into a temporary table
             dataframe.to_sql(
                 name=temp_table,
                 con=conn,
@@ -89,7 +95,6 @@ def load_table(table_name, dataframe, engine):
                 method="multi"
             )
 
-            # 2. Insert new records or update existing records
             upsert_sql = f"""
                 INSERT INTO staging."{table_name}" ({quoted_columns})
                 SELECT {quoted_columns}
@@ -100,20 +105,41 @@ def load_table(table_name, dataframe, engine):
 
             conn.execute(text(upsert_sql))
 
-            # 3. Update watermark for incremental tables only
-            if table_name not in FULL_LOAD_TABLES:
+            conn.execute(
+                text(f'DROP TABLE staging."{temp_table}"')
+            )
+
+        print(f"Loaded {table_name}: {len(dataframe)} rows")
+
+        logging.info(
+            f"Successfully loaded {len(dataframe)} rows "
+            f"into staging.{table_name}"
+        )
+
+    except Exception:
+        logging.exception(
+            f"Failed to load staging.{table_name}"
+        )
+        raise
+
+
+def update_watermarks(extracted_data, engine):
+
+    try:
+        with engine.begin() as conn:
+
+            for table_name in INCREMENTAL_TABLES:
+
+                dataframe = extracted_data[table_name]
+
+                if dataframe.empty:
+                    continue
 
                 latest_updated_at = (
                     dataframe["updated_at"].dropna().max()
                 )
 
                 if pd.notna(latest_updated_at):
-
-                    # Do not advance watermark into the future
-                    latest_updated_at = min(
-                        latest_updated_at,
-                        datetime.now(timezone.utc)
-                    )
 
                     conn.execute(
                         text("""
@@ -130,24 +156,10 @@ def load_table(table_name, dataframe, engine):
                         }
                     )
 
-            # 4. Remove temporary table
-            conn.execute(
-                text(f'DROP TABLE staging."{temp_table}"')
-            )
-
-        print(
-            f"Loaded {table_name}: {len(dataframe)} rows"
-        )
-
-        logging.info(
-            f"Successfully loaded {len(dataframe)} rows "
-            f"into staging.{table_name}"
-        )
+        logging.info("All incremental watermarks updated successfully.")
 
     except Exception:
-        logging.exception(
-            f"Failed to load staging.{table_name}"
-        )
+        logging.exception("Failed to update incremental watermarks.")
         raise
 
 
@@ -156,8 +168,25 @@ def load_all_tables(extracted_data):
     engine = get_warehouse_engine()
 
     try:
-        for table_name, dataframe in extracted_data.items():
-            load_table(table_name, dataframe, engine)
+
+        # Load full-refresh tables first.
+        for table_name in FULL_LOAD_TABLES:
+            load_table(
+                table_name,
+                extracted_data[table_name],
+                engine
+            )
+
+        # Load all incremental tables.
+        for table_name in INCREMENTAL_TABLES:
+            load_table(
+                table_name,
+                extracted_data[table_name],
+                engine
+            )
+
+        # Advance watermarks only after every table has loaded.
+        update_watermarks(extracted_data, engine)
 
     finally:
         engine.dispose()
