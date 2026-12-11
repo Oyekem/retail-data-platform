@@ -1,144 +1,95 @@
+# Retail Data Warehouse ERD
 
+## Star Schema
 
-\# Retail Data Warehouse ERD
+The warehouse uses a star schema consisting of three dimension tables and one fact table.
 
-
-
-\## Star Schema
-
-
+The fact table records sales at product-line level, while the dimensions provide customer, product, and date context.
 
 ```mermaid
-
 erDiagram
 
-&#x20;   DIM\_CUSTOMER ||--o{ FACT\_ORDER\_ITEMS : places
+    DIM_CUSTOMER ||--o{ FACT_ORDER_ITEMS : places
+    DIM_PRODUCT ||--o{ FACT_ORDER_ITEMS : sold_as
+    DIM_DATE ||--o{ FACT_ORDER_ITEMS : ordered_on
 
-&#x20;   DIM\_PRODUCT ||--o{ FACT\_ORDER\_ITEMS : sold\_as
+    DIM_CUSTOMER {
+        bigint customer_key PK
+        bigint customer_id
+        text first_name
+        text last_name
+        text email
+        text phone
+        date signup_date
+        boolean is_active
+        timestamptz effective_from
+        timestamptz effective_to
+        boolean is_current
+    }
 
-&#x20;   DIM\_DATE ||--o{ FACT\_ORDER\_ITEMS : ordered\_on
+    DIM_PRODUCT {
+        bigint product_key PK
+        bigint product_id
+        text sku
+        text product_name
+        text category_name
+        numeric unit_price
+        numeric cost_price
+        boolean is_active
+        timestamptz effective_from
+        timestamptz effective_to
+        boolean is_current
+    }
 
+    DIM_DATE {
+        int date_key PK
+        date full_date
+        int day_number
+        int month_number
+        text month_name
+        int quarter_number
+        int year_number
+        text day_of_week
+        boolean is_weekend
+    }
 
-
-&#x20;   DIM\_CUSTOMER {
-
-&#x20;       bigint customer\_key PK
-
-&#x20;       bigint customer\_id
-
-&#x20;       text first\_name
-
-&#x20;       text last\_name
-
-&#x20;       text email
-
-&#x20;       text city
-
-&#x20;       text country
-
-&#x20;       timestamptz effective\_from
-
-&#x20;       timestamptz effective\_to
-
-&#x20;       boolean is\_current
-
-&#x20;   }
-
-
-
-&#x20;   DIM\_PRODUCT {
-
-&#x20;       bigint product\_key PK
-
-&#x20;       bigint product\_id
-
-&#x20;       text sku
-
-&#x20;       text product\_name
-
-&#x20;       text category\_name
-
-&#x20;       numeric unit\_price
-
-&#x20;       numeric cost\_price
-
-&#x20;       timestamptz effective\_from
-
-&#x20;       timestamptz effective\_to
-
-&#x20;       boolean is\_current
-
-&#x20;   }
-
-
-
-&#x20;   DIM\_DATE {
-
-&#x20;       int date\_key PK
-
-&#x20;       date full\_date
-
-&#x20;       int day\_number
-
-&#x20;       int month\_number
-
-&#x20;       int quarter\_number
-
-&#x20;       int year\_number
-
-&#x20;   }
-
-
-
-&#x20;   FACT\_ORDER\_ITEMS {
-
-&#x20;       bigint order\_item\_id PK
-
-&#x20;       bigint order\_id
-
-&#x20;       bigint customer\_key FK
-
-&#x20;       bigint product\_key FK
-
-&#x20;       int order\_date\_key FK
-
-&#x20;       int quantity
-
-&#x20;       numeric unit\_price
-
-&#x20;       numeric discount\_pct
-
-&#x20;       numeric sales\_amount
-
-&#x20;       text order\_status
-
-&#x20;   }
-
+    FACT_ORDER_ITEMS {
+        bigint order_item_id PK
+        bigint order_id
+        bigint customer_key FK
+        bigint product_key FK
+        int order_date_key FK
+        int quantity
+        numeric unit_price
+        numeric discount_pct
+        numeric sales_amount
+        text order_status
+        timestamptz order_date
+        timestamptz created_at
+        timestamptz updated_at
+    }
 ```
 
+## Fact Table Grain
 
+One row in `analytics.fact_order_items` represents one product line within one customer order.
 
-\## Fact Table Grain
+For example, if an order contains three different products, the fact table contains three corresponding rows.
 
+## Design Decisions
 
+1. **Surrogate keys:** Customer and product dimensions use warehouse-generated surrogate keys to identify individual dimension versions.
 
-One row in `fact\_order\_items` represents one product line within one customer order.
+2. **SCD Type 2:** Customer and product dimensions use Slowly Changing Dimension Type 2 snapshots to preserve historical changes to tracked attributes.
 
+3. **Date dimension:** The date dimension provides calendar attributes such as month, quarter, year, day of week, and weekend indicators for time-based analysis.
 
+4. **Fact table measures:** The fact table stores quantity, unit price, discount percentage, and calculated sales amount.
 
-\## Design Decisions
+5. **Source traceability:** Original source identifiers, such as `customer_id`, `product_id`, `order_id`, and `order_item_id`, are retained for traceability.
 
+6. **Sales calculation:** Sales amount is calculated from quantity, unit price, and discount percentage:
 
+   `sales_amount = quantity * unit_price * (1 - discount_pct / 100)`
 
-1\. Surrogate keys are used for customer and product dimensions.
-
-2\. Customer and product dimensions use Slowly Changing Dimension Type 2 to preserve historical changes.
-
-3\. The date dimension provides calendar attributes for time-based analysis.
-
-4\. The fact table stores quantities, prices, discounts and calculated sales amounts.
-
-5\. Original source IDs are retained for traceability.
-
-
-
+7. **Historical accuracy:** The customer and product surrogate keys allow fact records to reference the appropriate dimension versions.
