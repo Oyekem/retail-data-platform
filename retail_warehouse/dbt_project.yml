@@ -24,3 +24,8 @@ models:
     marts:
       +materialized: table
 
+
+seeds:
+  retail_warehouse:
+    state_region_mapping:
+     
